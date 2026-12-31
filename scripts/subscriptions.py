@@ -315,8 +315,12 @@ STATUS_REVERTED = "reverted_on_our_account"
 # The alert conditions this module opens from a live signal and closes itself.
 # Anything outside them (a held flood batch, a failed unit, a reversion on our
 # own account) stays open until the thing that opened it is over, so a notify
-# tick five minutes later cannot mail "recovered" about an outage still running.
+# tick five minutes later cannot close an outage that is still running.
 MANAGED_ALERT_PREFIXES = ("probe:", "data:")
+
+# How long a managed condition must stay open, without a break, before the owner
+# is mailed about it. One that heals sooner is never mailed.
+OWNER_ALERT_AFTER_SECONDS = 30 * 60
 
 # One `alert --unit` reminder per unit per this long. ai-resets-probe.service
 # carries Restart=always with RestartSec=10, and systemd fires OnFailure= on
@@ -325,10 +329,10 @@ MANAGED_ALERT_PREFIXES = ("probe:", "data:")
 # still page, so a trigger this long after the last one sends one reminder.
 UNIT_ALERT_REPEAT_SECONDS = 6 * 3600
 
-# How long a Claude OAuth credential may read stale before the owner hears
-# about it. The plan's threshold, "token stale >30 min": the token refreshes
-# on the owner's next use of that profile, so anything shorter pages about
-# states that heal themselves.
+# How long a Claude OAuth credential may read stale before it is a condition at
+# all; OWNER_ALERT_AFTER_SECONDS then runs on top. The plan's threshold, "token
+# stale >30 min": the token refreshes on the owner's next use of that profile,
+# so anything shorter opens on states that heal themselves.
 TOKEN_STALE_ALERT_SECONDS = 30 * 60
 
 
@@ -1399,8 +1403,7 @@ class Store:
     def open_alert(self, condition: str, detail: str, *, now: int | None = None) -> bool:
         """Open an owner-alert condition. True only the first time it opens.
 
-        Deduped by condition so a probe that stays blind for six hours produces
-        one message, not seventy-two.
+        An open condition keeps its row, and with it the time it opened.
         """
         current = now_ts() if now is None else now
         with self.connect() as conn:
@@ -1422,7 +1425,7 @@ class Store:
             )
 
     def close_alert(self, condition: str) -> bool:
-        """Close a condition. True if it had been open, so recovery is mailed once."""
+        """Close a condition. True if it had been open."""
         with self.connect() as conn:
             deleted = conn.execute(
                 "DELETE FROM owner_alerts WHERE condition = ?", (condition,)
@@ -2348,69 +2351,79 @@ def dispatch_owner_alerts(
     app: "SubscriptionApp",
     conditions: dict[str, str],
     *,
+    now: int,
     dry_run: bool = False,
 ) -> int:
-    """Mail the owner once when a condition opens and once when it clears.
+    """Mail the owner once per opening of a condition, and never when it clears.
+
+    A managed condition waits OWNER_ALERT_AFTER_SECONDS first; the others are
+    mailed at once. `notified_at` is set only when the mail has left, so one
+    that failed is tried again on every tick while the condition is open.
 
     Only conditions this function's own inputs can prove are over get closed
     here — the probe and feed health checks, which are recomputed from live
     signals on every tick. A held flood batch, a failed unit or a reversion is
     opened elsewhere and stays open until the thing that opened it says
-    otherwise; auto-closing those mailed "recovered: deliveries:flood-held"
-    five minutes after the hold, with the batch still sitting unsent.
+    otherwise; auto-closing those ended a flood hold five minutes after it
+    began, with the batch still sitting unsent.
     """
     owner = app.config.owner_email
-    already_open = app.store.open_alert_conditions()
-    messages: list[tuple[str, str, str]] = []
+    messages: list[tuple[str, str, int]] = []
 
     for condition, detail in sorted(conditions.items()):
-        newly_open = (
-            condition not in already_open
-            if dry_run
-            else app.store.open_alert(condition, detail)
-        )
-        if newly_open:
-            messages.append((condition, condition, detail))
-    managed = {
-        condition
-        for condition in already_open
-        if condition.startswith(MANAGED_ALERT_PREFIXES)
-    }
-    for condition in sorted(managed - set(conditions)):
-        cleared = True if dry_run else app.store.close_alert(condition)
-        if cleared:
-            messages.append((condition, f"recovered: {condition}", "This condition has cleared."))
+        if not dry_run:
+            app.store.open_alert(condition, detail, now=now)
+        row = app.store.alert_row(condition)
+        opened_at = row["opened_at"] if row else now
+        if row and row["notified_at"] is not None:
+            continue
+        if (
+            condition.startswith(MANAGED_ALERT_PREFIXES)
+            and now - opened_at < OWNER_ALERT_AFTER_SECONDS
+        ):
+            continue
+        messages.append((condition, detail, opened_at))
+    if not dry_run:
+        for condition in app.store.open_alert_conditions() - set(conditions):
+            if condition.startswith(MANAGED_ALERT_PREFIXES):
+                app.store.close_alert(condition)
 
-    if not messages:
-        return 0
     if not owner:
-        for _, subject, detail in messages:
-            print(f"ALERT (no OWNER_EMAIL set, not mailed): {subject} — {detail}")
+        for condition, detail, _ in messages:
+            print(f"ALERT (no OWNER_EMAIL set, not mailed): {condition} — {detail}")
+            if not dry_run:
+                # The journal is the channel here, and it has the alert now.
+                app.store.mark_alert_notified(condition, now=now)
         return 0
     if dry_run:
-        for _, subject, detail in messages:
-            print(f"would alert {owner}: [ai-resets alert] {subject} — {detail}")
+        for condition, detail, _ in messages:
+            print(f"would alert {owner}: [ai-resets alert] {condition} — {detail}")
         return len(messages)
 
     sent = 0
-    for condition, subject, detail in messages:
-        full_subject, html_body, text_body = app.owner_message(subject, detail)
+    for condition, detail, opened_at in messages:
+        full_subject, html_body, text_body = app.owner_message(condition, detail)
         try:
             app.mailer.send(
                 to=owner,
                 subject=full_subject,
                 html_body=html_body,
                 text_body=text_body,
-                idempotency_key=app.opaque_bucket("alert", f"{condition}:{subject}"),
+                # Resend keeps a key for 24 hours. The opening time lets a second
+                # outage that day through and still stops a retry sending twice.
+                idempotency_key=app.opaque_bucket("alert", f"{condition}:{opened_at}"),
                 headers={},
             )
         except RuntimeError as exc:
-            # Never silent: if the alert channel is down, the unit must fail so
-            # `systemctl --failed` shows it.
-            print(f"ALERT UNDELIVERED {subject}: {exc}", file=sys.stderr)
-        else:
-            app.store.mark_alert_notified(condition)
-            sent += 1
+            # Resend took an earlier try whose answer never reached us, and
+            # refuses the key because the detail has a newer age: it was mailed.
+            if "invalid_idempotent_request" not in str(exc):
+                # Never silent: if the alert channel is down, the unit must fail
+                # so `systemctl --failed` shows it.
+                print(f"ALERT UNDELIVERED {condition}: {exc}", file=sys.stderr)
+                continue
+        app.store.mark_alert_notified(condition, now=now)
+        sent += 1
     return sent
 
 
@@ -2483,6 +2496,7 @@ def run_notifier(
         dispatch_owner_alerts(
             app,
             {**health_conditions(config, health, data, now), **reversions},
+            now=now,
             dry_run=True,
         )
         if not app.mailer_is_live:
@@ -2494,7 +2508,7 @@ def run_notifier(
         print(f"ADOPTED {old_key} -> {new_key}")
     if plan.baseline:
         print(f"initialized notification baseline with {plan.new_count} existing events")
-        dispatch_owner_alerts(app, health_conditions(config, health, data, now), dry_run=False)
+        dispatch_owner_alerts(app, health_conditions(config, health, data, now), now=now)
         return 0
 
     if plan.historical:
@@ -2607,7 +2621,7 @@ def run_notifier(
     alerts = dispatch_owner_alerts(
         app,
         {**health_conditions(config, health, data, now), **reversions},
-        dry_run=False,
+        now=now,
     )
     print(
         f"discovered={plan.new_count} historical={len(plan.historical)} "
