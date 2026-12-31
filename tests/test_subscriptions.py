@@ -27,6 +27,7 @@ from scripts.subscriptions import (
     FLOOD_CAP,
     ORIGIN_ANNOUNCEMENT,
     ORIGIN_PROBE,
+    OWNER_ALERT_AFTER_SECONDS,
     STAGE_CONFIRMED,
     STAGE_NEW,
     STAGE_RETRACTED,
@@ -716,11 +717,12 @@ class DeliveryGuardTests(unittest.TestCase):
 
     # ─── Owner alerts ────────────────────────────────────────────────────────
 
-    def test_a_blind_probe_alerts_the_owner_once_and_recovers_once(self):
+    def test_a_blind_probe_alerts_the_owner_once_and_recovers_silently(self):
         self.baseline()
         self.write_feed([])
         self.write_health(blind_since=NOW - 3600, consecutive_failures=35)
 
+        run_notifier(self.config, self.app, now=NOW - OWNER_ALERT_AFTER_SECONDS)
         run_notifier(self.config, self.app, now=NOW)
         alerts = [m for m in self.mailer.messages if m["to"] == "owner@example.test"]
         self.assertEqual(len(alerts), 1)
@@ -736,8 +738,8 @@ class DeliveryGuardTests(unittest.TestCase):
         self.write_health()
         run_notifier(self.config, self.app, now=NOW)
         alerts = [m for m in self.mailer.messages if m["to"] == "owner@example.test"]
-        self.assertEqual(len(alerts), 2)
-        self.assertIn("recovered", alerts[1]["subject"])
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(self.store.open_alert_conditions(), set())
 
     def test_a_stalled_publish_pipeline_alerts_the_owner(self):
         self.baseline()
@@ -745,6 +747,7 @@ class DeliveryGuardTests(unittest.TestCase):
         self.config.data_file.write_text(
             json.dumps({"generated_at": iso(NOW - 4 * 3600), "vendors": {}})
         )
+        run_notifier(self.config, self.app, now=NOW - OWNER_ALERT_AFTER_SECONDS)
         run_notifier(self.config, self.app, now=NOW)
         subjects = [
             m["subject"] for m in self.mailer.messages if m["to"] == "owner@example.test"
@@ -762,8 +765,10 @@ class DeliveryGuardTests(unittest.TestCase):
         )
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            run_notifier(app.config, app, now=NOW)
-        self.assertIn("no OWNER_EMAIL set", buffer.getvalue())
+            for now in (NOW - OWNER_ALERT_AFTER_SECONDS, NOW, NOW + 300):
+                run_notifier(app.config, app, now=now)
+        # Once in the journal too, not on every tick.
+        self.assertEqual(buffer.getvalue().count("no OWNER_EMAIL set"), 1)
         self.assertEqual(self.mailer.messages, [])
 
     # ─── The message itself ──────────────────────────────────────────────────
@@ -1038,8 +1043,9 @@ class AccountProbeAlertTests(unittest.TestCase):
         self.notify()
         self.assertEqual(self.owner_mails(), [])
 
-    def test_a_stale_token_pages_once_and_recovers_once(self):
+    def test_a_stale_token_pages_once_and_recovers_silently(self):
         self.write_health(**{"claude:b": {"token_stale": True, "last_ok_at": NOW - 7200}})
+        self.notify(NOW - OWNER_ALERT_AFTER_SECONDS)
         self.notify()
         alerts = self.owner_mails()
         self.assertEqual(len(alerts), 1)
@@ -1051,14 +1057,14 @@ class AccountProbeAlertTests(unittest.TestCase):
 
         self.write_health(**{"claude:b": {}})
         self.notify()
-        alerts = self.owner_mails()
-        self.assertEqual(len(alerts), 2)
-        self.assertIn("recovered: probe:claude:b:token", alerts[1]["subject"])
+        self.assertEqual(len(self.owner_mails()), 1)
+        self.assertEqual(self.store.open_alert_conditions(), set())
 
     def test_a_blind_claude_account_pages(self):
         self.write_health(
             **{"claude:a": {"updated_at": NOW - 3600, "last_ok_at": NOW - 3600, "consecutive_failures": 40}}
         )
+        self.notify(NOW - OWNER_ALERT_AFTER_SECONDS)
         self.notify()
         subjects = [m["subject"] for m in self.owner_mails()]
         self.assertTrue(any("probe:claude:a:blind" in s for s in subjects), subjects)
@@ -1083,8 +1089,9 @@ class AccountProbeAlertTests(unittest.TestCase):
         self.write_health()
         self.assertEqual(self.conditions(), {})
 
-    def test_a_stale_second_codex_account_pages_once_and_recovers_once(self):
+    def test_a_stale_second_codex_account_pages_once_and_recovers_silently(self):
         self.write_health(**{"codex:b": self.STALE_B})
+        self.notify(NOW - OWNER_ALERT_AFTER_SECONDS)
         self.notify()
         alerts = self.owner_mails()
         self.assertEqual(len(alerts), 1)
@@ -1095,9 +1102,8 @@ class AccountProbeAlertTests(unittest.TestCase):
 
         self.write_health(**{"codex:b": {"label": "codex:b"}})
         self.notify()
-        alerts = self.owner_mails()
-        self.assertEqual(len(alerts), 2)
-        self.assertIn("recovered: probe:codex:b:blind", alerts[1]["subject"])
+        self.assertEqual(len(self.owner_mails()), 1)
+        self.assertEqual(self.store.open_alert_conditions(), set())
 
     def test_a_failing_second_codex_account_pages_while_its_block_is_fresh(self):
         # The probe keeps writing b's block every round while b fails, so the
@@ -1122,11 +1128,183 @@ class AccountProbeAlertTests(unittest.TestCase):
 
     def test_the_dry_run_names_the_second_codex_account_s_alert(self):
         self.write_health(**{"codex:b": self.STALE_B})
+        self.notify(NOW - OWNER_ALERT_AFTER_SECONDS)
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             run_notifier(self.config, self.app, dry_run=True, now=NOW)
         self.assertIn("probe:codex:b:blind", buffer.getvalue())
         self.assertEqual(self.owner_mails(), [])
+
+
+class OwnerAlertTimingTests(unittest.TestCase):
+    """When a condition is mailed, driven tick by tick through run_notifier."""
+
+    REVERTED = "incident:reverted:openai:1"
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        root = Path(self.tempdir.name)
+        self.config = Config(
+            api_key="test-key",
+            secret="s" * 48,
+            db_path=root / "subscriptions.db",
+            public_url="https://resets.example.test",
+            from_email="AI Reset Watch <updates@example.test>",
+            data_file=root / "data.json",
+            state_dir=root / "state",
+            owner_email="owner@example.test",
+        )
+        self.config.state_dir.mkdir()
+        self.store = Store(self.config.db_path)
+        self.store.init()
+        self.mailer = FakeMailer()
+        self.app = SubscriptionApp(self.config, self.store, self.mailer)
+        self.store.discover_events([event("openai:baseline", "openai")], now=NOW)
+
+    def tick(self, minute, *, blind=False, reverted=False, dry_run=False):
+        """One notify run `minute` minutes in; returns (stdout, stderr)."""
+        now = NOW + minute * 60
+        events = [event("openai:1", "openai", status="reverted_on_our_account")]
+        self.config.data_file.write_text(
+            json.dumps(
+                {
+                    "generated_at": iso(now - 60),
+                    "vendors": {"openai": {"events": events if reverted else []}},
+                }
+            )
+        )
+        block = {"label": "codex", "updated_at": now - 30, "last_ok_at": now - 30,
+                 "consecutive_failures": 0, "blind_since": now - 900 if blind else None}
+        (self.config.state_dir / "probe_health.json").write_text(json.dumps({"codex": block}))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            run_notifier(self.config, self.app, dry_run=dry_run, now=now)
+        return out.getvalue(), err.getvalue()
+
+    def rows(self):
+        with self.store.connect() as conn:
+            return [tuple(row) for row in conn.execute("SELECT * FROM owner_alerts")]
+
+    def test_an_outage_is_mailed_once_and_only_after_half_an_hour(self):
+        sent_after = []
+        for minute in range(0, 95, 5):
+            self.tick(minute, blind=True)
+            sent_after.append(len(self.mailer.messages))
+        self.assertEqual(sent_after, [0] * 6 + [1] * 13)
+        self.assertIn("probe:codex:blind", self.mailer.messages[0]["subject"])
+
+    def test_an_outage_that_heals_within_half_an_hour_is_never_mailed(self):
+        self.tick(0, blind=True)
+        self.tick(25, blind=True)
+        self.tick(30)
+        self.assertEqual(self.mailer.messages, [])
+        self.assertEqual(self.rows(), [])
+
+    def test_a_break_starts_the_half_hour_again(self):
+        for minute, blind in ((0, True), (20, True), (25, False), (30, True), (55, True)):
+            self.tick(minute, blind=blind)
+        self.assertEqual(self.mailer.messages, [])
+        self.tick(60, blind=True)
+        self.assertEqual(len(self.mailer.messages), 1)
+
+    def test_a_reversion_is_mailed_on_its_first_tick(self):
+        self.tick(0, reverted=True)
+        self.tick(5, reverted=True)
+        self.assertEqual(len(self.mailer.messages), 1)
+        self.assertIn(self.REVERTED, self.mailer.messages[0]["subject"])
+
+    def test_a_mail_that_failed_to_leave_is_tried_again_on_the_next_tick(self):
+        for condition, state in (
+            ("probe:codex:blind", {"blind": True}),
+            (self.REVERTED, {"reverted": True}),
+        ):
+            with self.subTest(condition=condition):
+                self.mailer.messages.clear()
+                self.tick(0, **state)
+                self.mailer.messages.clear()
+                with self.store.connect() as conn:
+                    conn.execute("UPDATE owner_alerts SET notified_at = NULL")
+                self.mailer.fail_next = 1
+                _, err = self.tick(30, **state)
+                self.assertIn(f"ALERT UNDELIVERED {condition}", err)
+                self.assertEqual(self.mailer.messages, [])
+                self.tick(35, **state)
+                self.tick(40, **state)
+                self.assertEqual(len(self.mailer.messages), 1)
+                self.assertIn(condition, self.mailer.messages[0]["subject"])
+
+    def test_a_failed_mail_is_dropped_once_the_outage_is_over(self):
+        self.tick(0, blind=True)
+        self.mailer.fail_next = 1
+        self.tick(30, blind=True)
+        self.tick(35)
+        self.assertEqual(self.mailer.messages, [])
+
+    def test_the_key_holds_for_one_outage_and_changes_for_the_next(self):
+        # Resend keeps a key for 24 hours: the retry must reuse it, and a
+        # second outage the same day must not.
+        keys = []
+
+        def refuse_first(**message):
+            keys.append(message["idempotency_key"])
+            if len(keys) == 1:
+                raise RuntimeError("Resend network error: timed out")
+            return "message"
+
+        self.mailer.send = refuse_first
+        for minute, blind in ((0, True), (30, True), (35, True), (40, False), (45, True), (75, True)):
+            self.tick(minute, blind=blind)
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[1], keys[2])
+
+    def test_a_key_resend_already_took_counts_as_mailed(self):
+        # The first answer was lost after Resend accepted the mail. The retry
+        # states a newer age, so Resend refuses the reused key.
+        self.tick(0, blind=True)
+        self.mailer.send = unittest.mock.Mock(
+            side_effect=RuntimeError("Resend HTTP 409: invalid_idempotent_request")
+        )
+        _, err = self.tick(30, blind=True)
+        self.tick(35, blind=True)
+        self.assertEqual(self.mailer.send.call_count, 1)
+        self.assertNotIn("UNDELIVERED", err)
+
+    def test_a_condition_mailed_before_this_rule_is_not_mailed_again(self):
+        self.store.open_alert("probe:codex:blind", "old", now=NOW - 7200)
+        self.store.mark_alert_notified("probe:codex:blind", now=NOW - 7200)
+        self.tick(0, blind=True)
+        self.tick(30, blind=True)
+        self.tick(35)
+        self.assertEqual(self.mailer.messages, [])
+
+    def test_the_dry_run_announces_exactly_what_the_run_then_mails(self):
+        announced = []
+        for minute, state in (
+            (0, {"blind": True, "reverted": True}),
+            (25, {"blind": True, "reverted": True}),
+            (30, {"blind": True, "reverted": True}),  # refused, so tried again
+            (35, {"blind": True, "reverted": True}),
+            (40, {"blind": True, "reverted": True}),
+            (45, {"reverted": True}),
+        ):
+            with self.subTest(minute=minute):
+                before, sent = self.rows(), len(self.mailer.messages)
+                out, _ = self.tick(minute, dry_run=True, **state)
+                self.assertEqual(self.rows(), before)
+                self.assertEqual(len(self.mailer.messages), sent)
+                would = re.findall(r"would alert \S+: \[ai-resets alert\] (\S+)", out)
+                self.assertNotIn("recovered", out)
+                self.mailer.fail_next = 1 if minute == 30 else 0
+                _, err = self.tick(minute, **state)
+                tried = re.findall(r"ALERT UNDELIVERED (\S+):", err) + [
+                    m["subject"].removeprefix("[ai-resets alert] ")
+                    for m in self.mailer.messages[sent:]
+                ]
+                self.assertEqual(would, tried)
+                announced.append(len(would))
+        self.assertEqual(announced, [1, 0, 1, 1, 0, 0])
 
 
 class IncidentKeyTests(unittest.TestCase):
@@ -1967,8 +2145,8 @@ class OwnerAlertUnitTests(unittest.TestCase):
 
     def test_a_held_flood_batch_is_never_reported_as_recovered_on_its_own(self):
         # dispatch_owner_alerts used to close every condition it did not
-        # recompute, so a flood hold mailed "recovered" five minutes later
-        # while the batch was still sitting unsent.
+        # recompute, so a flood hold read as over five minutes later while the
+        # batch was still sitting unsent.
         self.store.open_alert("deliveries:flood-held", "4 events arrived at once.")
         self.config.data_file.write_text(
             json.dumps({"generated_at": iso(NOW - 60), "vendors": {}})

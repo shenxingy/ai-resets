@@ -130,8 +130,8 @@ OBSERVATION_FIELDS = (
     "observed_after",
 )
 
-# 15 minutes, the same threshold the owner alert uses for "probe blind", so the
-# badge can never say "verified" while the operator is being paged about
+# 15 minutes, the same threshold that opens the owner's "probe blind" alert, so
+# the badge can never say "verified" while the operator is being paged about
 # silence on the very same probe.
 PROBE_STALE_SECONDS = 900
 OBSERVATIONS_SHOWN = 6
